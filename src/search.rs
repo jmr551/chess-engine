@@ -173,11 +173,27 @@ impl SearchInfo {
     }
 }
 
+#[inline(always)]
+fn static_eval_cp(board: &Board, pt: &mut PawnTable) -> i32 {
+    let classical = evaluate(board, pt);
+    if crate::nnue::is_enabled() {
+        let nnue = crate::nnue::evaluate(board);
+        // Blend is configurable via UCI option NNUEBlend (0..100).
+        let blend = crate::nnue::blend_percent();
+        (classical * (100 - blend) + nnue * blend) / 100
+    } else {
+        classical
+    }
+}
+
 pub fn iterative_deepening(board: &mut Board, info: &mut SearchInfo, tt: &TT) {
     info.stopped = false;
     info.nodes = 0;
     info.best_move = Move::NONE;
     info.age_history();
+    if crate::nnue::is_enabled() {
+        crate::nnue::reset_thread_cache();
+    }
 
     let max_depth = info.tc.max_depth;
     let mut prev_score = 0i32;
@@ -319,7 +335,7 @@ fn negamax(
 ) -> i32 {
     // Ply overflow guard: return eval if we've gone too deep
     if info.ply >= MAX_PLY - 1 {
-        return if !board.in_check() { evaluate(board, &mut info.pawn_table) } else { 0 };
+        return if !board.in_check() { static_eval_cp(board, &mut info.pawn_table) } else { 0 };
     }
 
     info.pv[info.ply].clear();
@@ -384,7 +400,7 @@ fn negamax(
 
     // Static eval for pruning decisions, corrected by pawn-structure history
     let static_eval = if !in_check {
-        let raw = evaluate(board, &mut info.pawn_table);
+        let raw = static_eval_cp(board, &mut info.pawn_table);
         let corr = info.correction.get(pawn_hash(board), board.side as usize);
         raw + corr
     } else {
@@ -991,7 +1007,7 @@ fn contempt(board: &Board) -> i32 {
 
 fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInfo, tt: &TT) -> i32 {
     if info.ply >= MAX_PLY - 1 {
-        return if !board.in_check() { evaluate(board, &mut info.pawn_table) } else { 0 };
+        return if !board.in_check() { static_eval_cp(board, &mut info.pawn_table) } else { 0 };
     }
 
     info.nodes += 1;
@@ -1071,7 +1087,7 @@ fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInf
         }
     }
 
-    let static_eval = evaluate(board, &mut info.pawn_table);
+    let static_eval = static_eval_cp(board, &mut info.pawn_table);
 
     // Use TT score to correct stand_pat (similar to main search eval correction)
     let stand_pat = if tt_hit {
