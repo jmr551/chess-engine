@@ -5,6 +5,7 @@ mod eval;
 mod movegen;
 mod movesort;
 mod search;
+mod threads;
 mod time_mgmt;
 mod tt;
 mod types;

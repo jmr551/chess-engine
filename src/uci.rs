@@ -1,7 +1,7 @@
 use crate::board::{Board, init_zobrist};
 use crate::bitboard::init_tables;
 use crate::movegen::*;
-use crate::search::*;
+use crate::threads::smp_search;
 use crate::time_mgmt::TimeControl;
 use crate::tt::TT;
 use crate::types::*;
@@ -12,10 +12,10 @@ pub fn uci_loop() {
     init_tables();
     init_zobrist();
     crate::search::init_lmr();
-    crate::eval::init_pawn_table();
 
     let mut board = Board::startpos();
     let mut tt = TT::new(64); // 64 MB
+    let mut num_threads: usize = 1;
 
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
@@ -38,6 +38,7 @@ pub fn uci_loop() {
                 println!("id name Oxide Chess");
                 println!("id author JoseR");
                 println!("option name Hash type spin default 64 min 1 max 1024");
+                println!("option name Threads type spin default 1 min 1 max 64");
                 println!("uciok");
             }
             "isready" => {
@@ -53,6 +54,11 @@ pub fn uci_loop() {
                                 tt = TT::new(mb);
                             }
                         }
+                        "threads" => {
+                            if let Ok(t) = tokens[4].parse::<usize>() {
+                                num_threads = t.max(1).min(64);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -66,10 +72,9 @@ pub fn uci_loop() {
             }
             "go" => {
                 let tc = parse_go(&tokens, board.side);
-                let mut info = SearchInfo::new();
-                info.tc = tc;
-                iterative_deepening(&mut board, &mut info, &mut tt);
-                println!("bestmove {}", info.best_move.to_uci());
+                tt.bump_generation();
+                let result = smp_search(&board, tc, &tt, num_threads);
+                println!("bestmove {}", result.best_move.to_uci());
             }
             "perft" => {
                 if tokens.len() > 1 {

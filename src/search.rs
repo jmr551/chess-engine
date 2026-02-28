@@ -1,31 +1,35 @@
 use crate::board::Board;
-use crate::eval::{evaluate, pawn_hash};
+use crate::eval::{evaluate, pawn_hash, PawnTable};
 use crate::movegen::*;
 use crate::movesort::*;
 use crate::time_mgmt::TimeControl;
 use crate::tt::*;
 use crate::types::*;
 
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
+
 // Precomputed LMR reduction table: [depth][move_count]
-// Avoids computing ln() in the hot path
-static mut LMR_TABLE: [[i32; 64]; 64] = [[0; 64]; 64];
+static LMR_TABLE: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
 
 pub fn init_lmr() {
-    unsafe {
+    LMR_TABLE.get_or_init(|| {
+        let mut table = [[0i32; 64]; 64];
         for depth in 1..64 {
             for moves in 1..64 {
-                LMR_TABLE[depth][moves] =
+                table[depth][moves] =
                     1 + ((depth as f64).ln() * (moves as f64).ln() / 2.5) as i32;
             }
         }
-    }
+        table
+    });
 }
 
 #[inline(always)]
 fn lmr_reduction(depth: i32, moves_searched: usize) -> i32 {
     let d = (depth as usize).min(63);
     let m = moves_searched.min(63);
-    unsafe { LMR_TABLE[d][m] }
+    LMR_TABLE.get().unwrap()[d][m]
 }
 
 /// Continuation history: indexed by [prev_piece][prev_to][curr_piece][curr_to]
@@ -101,10 +105,12 @@ pub struct SearchInfo {
     pub eval_stack: [i32; MAX_PLY],       // static eval at each ply for improving detection
     pub move_stack: [Move; MAX_PLY],      // move made at each ply (for cont_history_2)
     pub correction: CorrectionHistory,    // pawn-structure-based eval correction
+    pub pawn_table: PawnTable,            // per-thread pawn hash table
     pub tc: TimeControl,
     pub stopped: bool,
     pub best_move: Move,
     pub pv: Vec<Vec<Move>>,
+    pub smp_thread_id: usize,            // 0 = main thread (prints info)
 }
 
 impl SearchInfo {
@@ -123,10 +129,12 @@ impl SearchInfo {
             eval_stack: [0i32; MAX_PLY],
             move_stack: [Move::NONE; MAX_PLY],
             correction: CorrectionHistory::new(),
+            pawn_table: PawnTable::new(),
             tc: TimeControl::new(),
             stopped: false,
             best_move: Move::NONE,
             pv: vec![Vec::new(); MAX_PLY + 1],
+            smp_thread_id: 0,
         }
     }
 
@@ -156,26 +164,39 @@ impl SearchInfo {
 
     fn check_time(&mut self) {
         if self.nodes & 2047 == 0 {
-            if self.tc.hard_stop() {
+            if crate::threads::STOP.load(Ordering::Relaxed) {
+                self.stopped = true;
+            } else if self.tc.hard_stop() {
                 self.stopped = true;
             }
         }
     }
 }
 
-pub fn iterative_deepening(board: &mut Board, info: &mut SearchInfo, tt: &mut TT) {
+pub fn iterative_deepening(board: &mut Board, info: &mut SearchInfo, tt: &TT) {
     info.stopped = false;
     info.nodes = 0;
     info.best_move = Move::NONE;
     info.age_history();
-    tt.new_search();
 
     let max_depth = info.tc.max_depth;
     let mut prev_score = 0i32;
     let mut prev_best = Move::NONE;
     let mut bm_stability = 0u32;
 
+    let is_main = info.smp_thread_id == 0;
+
     for depth in 1..=max_depth {
+        // Lazy SMP depth diversification: helper threads skip certain depths
+        // to explore different parts of the search tree
+        if !is_main && depth >= 5 {
+            let tid = info.smp_thread_id;
+            // Odd threads search odd depths, even threads search even depths (after thread 2)
+            if tid >= 2 && (depth as usize % 2) != (tid % 2) {
+                continue;
+            }
+        }
+
         info.ply = 0;
         info.seldepth = 0;
         info.root_depth = depth;
@@ -223,19 +244,6 @@ pub fn iterative_deepening(board: &mut Board, info: &mut SearchInfo, tt: &mut TT
             }
         }
 
-        // Score instability: if score drops significantly, extend search time
-        if depth >= 5 && !info.tc.infinite {
-            let score_drop = prev_score - score;
-            if score_drop > 30 {
-                // Extend allocated time by up to 50% based on drop magnitude
-                let extend_pct = ((score_drop as u64) * 2).min(50);
-                let extra = info.tc.allocated_ms * extend_pct / 100;
-                info.tc.allocated_ms += extra;
-                // Cap at hard limit
-                info.tc.allocated_ms = info.tc.allocated_ms.min(info.tc.max_ms);
-            }
-        }
-
         prev_score = score;
 
         info.best_move = if !info.pv[0].is_empty() {
@@ -244,44 +252,58 @@ pub fn iterative_deepening(board: &mut Board, info: &mut SearchInfo, tt: &mut TT
             info.best_move
         };
 
-        // Track best move stability for time management
-        if info.best_move == prev_best {
-            bm_stability += 1;
-        } else {
-            bm_stability = 0;
-            prev_best = info.best_move;
-        }
+        // Only main thread handles time management and info output
+        if is_main {
+            // Score instability: if score drops significantly, extend search time
+            if depth >= 5 && !info.tc.infinite {
+                let score_drop = prev_score - score;
+                if score_drop > 30 {
+                    let extend_pct = ((score_drop as u64) * 2).min(50);
+                    let extra = info.tc.allocated_ms * extend_pct / 100;
+                    info.tc.allocated_ms += extra;
+                    info.tc.allocated_ms = info.tc.allocated_ms.min(info.tc.max_ms);
+                }
+            }
 
-        let elapsed = info.tc.elapsed_ms().max(1);
-        let nps = info.nodes * 1000 / elapsed;
-        let hashfull = tt.hashfull();
-        let pv_str: String = info.pv[0]
-            .iter()
-            .map(|m| m.to_uci())
-            .collect::<Vec<_>>()
-            .join(" ");
+            // Track best move stability for time management
+            if info.best_move == prev_best {
+                bm_stability += 1;
+            } else {
+                bm_stability = 0;
+                prev_best = info.best_move;
+            }
 
-        if score > MATE_SCORE - 100 {
-            let mate_in = ((MATE_SCORE - score + 1) / 2) as i32;
-            println!(
-                "info depth {} seldepth {} score mate {} nodes {} time {} nps {} hashfull {} pv {}",
-                depth, info.seldepth, mate_in, info.nodes, elapsed, nps, hashfull, pv_str
-            );
-        } else if score < -MATE_SCORE + 100 {
-            let mate_in = -((MATE_SCORE + score + 1) / 2) as i32;
-            println!(
-                "info depth {} seldepth {} score mate {} nodes {} time {} nps {} hashfull {} pv {}",
-                depth, info.seldepth, mate_in, info.nodes, elapsed, nps, hashfull, pv_str
-            );
-        } else {
-            println!(
-                "info depth {} seldepth {} score cp {} nodes {} time {} nps {} hashfull {} pv {}",
-                depth, info.seldepth, score, info.nodes, elapsed, nps, hashfull, pv_str
-            );
-        }
+            let elapsed = info.tc.elapsed_ms().max(1);
+            let nps = info.nodes * 1000 / elapsed;
+            let hashfull = tt.hashfull();
+            let pv_str: String = info.pv[0]
+                .iter()
+                .map(|m| m.to_uci())
+                .collect::<Vec<_>>()
+                .join(" ");
 
-        if info.tc.should_stop_with_stability(bm_stability) {
-            break;
+            if score > MATE_SCORE - 100 {
+                let mate_in = ((MATE_SCORE - score + 1) / 2) as i32;
+                println!(
+                    "info depth {} seldepth {} score mate {} nodes {} time {} nps {} hashfull {} pv {}",
+                    depth, info.seldepth, mate_in, info.nodes, elapsed, nps, hashfull, pv_str
+                );
+            } else if score < -MATE_SCORE + 100 {
+                let mate_in = -((MATE_SCORE + score + 1) / 2) as i32;
+                println!(
+                    "info depth {} seldepth {} score mate {} nodes {} time {} nps {} hashfull {} pv {}",
+                    depth, info.seldepth, mate_in, info.nodes, elapsed, nps, hashfull, pv_str
+                );
+            } else {
+                println!(
+                    "info depth {} seldepth {} score cp {} nodes {} time {} nps {} hashfull {} pv {}",
+                    depth, info.seldepth, score, info.nodes, elapsed, nps, hashfull, pv_str
+                );
+            }
+
+            if info.tc.should_stop_with_stability(bm_stability) {
+                break;
+            }
         }
     }
 }
@@ -292,12 +314,12 @@ fn negamax(
     mut alpha: i32,
     beta: i32,
     info: &mut SearchInfo,
-    tt: &mut TT,
+    tt: &TT,
     is_pv: bool,
 ) -> i32 {
     // Ply overflow guard: return eval if we've gone too deep
     if info.ply >= MAX_PLY - 1 {
-        return if !board.in_check() { evaluate(board) } else { 0 };
+        return if !board.in_check() { evaluate(board, &mut info.pawn_table) } else { 0 };
     }
 
     info.pv[info.ply].clear();
@@ -362,7 +384,7 @@ fn negamax(
 
     // Static eval for pruning decisions, corrected by pawn-structure history
     let static_eval = if !in_check {
-        let raw = evaluate(board);
+        let raw = evaluate(board, &mut info.pawn_table);
         let corr = info.correction.get(pawn_hash(board), board.side as usize);
         raw + corr
     } else {
@@ -967,9 +989,9 @@ fn contempt(board: &Board) -> i32 {
     -(phase * 15) / 24 // -15 in middlegame, 0 in endgame
 }
 
-fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInfo, tt: &mut TT) -> i32 {
+fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInfo, tt: &TT) -> i32 {
     if info.ply >= MAX_PLY - 1 {
-        return if !board.in_check() { evaluate(board) } else { 0 };
+        return if !board.in_check() { evaluate(board, &mut info.pawn_table) } else { 0 };
     }
 
     info.nodes += 1;
@@ -1049,7 +1071,7 @@ fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInf
         }
     }
 
-    let static_eval = evaluate(board);
+    let static_eval = evaluate(board, &mut info.pawn_table);
 
     // Use TT score to correct stand_pat (similar to main search eval correction)
     let stand_pat = if tt_hit {

@@ -26,19 +26,6 @@ impl PawnTable {
     }
 }
 
-// Global pawn table (thread-local for safety)
-static mut PAWN_TABLE: Option<PawnTable> = None;
-
-pub fn init_pawn_table() {
-    unsafe {
-        PAWN_TABLE = Some(PawnTable::new());
-    }
-}
-
-fn pawn_table() -> &'static mut PawnTable {
-    unsafe { PAWN_TABLE.as_mut().unwrap() }
-}
-
 /// Compute a hash key for just the pawns
 pub fn pawn_hash(board: &Board) -> u64 {
     let z = zobrist();
@@ -341,7 +328,7 @@ const ROOK_TROPISM_MG: i32 = 3;
 const QUEEN_TROPISM_MG: i32 = 4;
 const QUEEN_TROPISM_EG: i32 = 3;
 
-pub fn evaluate(board: &Board) -> i32 {
+pub fn evaluate(board: &Board, pt: &mut PawnTable) -> i32 {
     let mut mg = [0i32; 2];
     let mut eg = [0i32; 2];
     let mut phase = 0i32;
@@ -363,7 +350,6 @@ pub fn evaluate(board: &Board) -> i32 {
 
     // === Pawn structure (cached in pawn hash table) ===
     let pawn_key = pawn_hash(board);
-    let pt = pawn_table();
     let pt_idx = (pawn_key as usize) & pt.mask;
     let cached = &pt.table[pt_idx];
 
