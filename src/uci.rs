@@ -8,6 +8,7 @@ use crate::types::*;
 use std::io::{self, BufRead};
 
 pub fn uci_loop() {
+    crate::magic::init_magics();
     init_tables();
     init_zobrist();
     crate::search::init_lmr();

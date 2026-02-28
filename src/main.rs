@@ -1,5 +1,6 @@
 mod bitboard;
 mod board;
+mod magic;
 mod eval;
 mod movegen;
 mod movesort;

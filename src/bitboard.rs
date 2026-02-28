@@ -1,4 +1,5 @@
 use crate::types::*;
+use crate::magic;
 use std::sync::OnceLock;
 
 pub const FILE_A: u64 = 0x0101_0101_0101_0101;
@@ -88,54 +89,20 @@ pub fn pawn_attacks_bb(color: Color, pawns: u64) -> u64 {
     }
 }
 
-// Ray-based sliding attacks (no magic bitboards - simpler, fast enough)
+// Magic bitboard sliding attacks - O(1) table lookup
+#[inline(always)]
 pub fn bishop_attacks(sq: Square, occ: u64) -> u64 {
-    let mut attacks = 0u64;
-    let dirs: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
-    let r0 = (sq / 8) as i8;
-    let f0 = (sq % 8) as i8;
-    for &(dr, df) in &dirs {
-        let mut r = r0 + dr;
-        let mut f = f0 + df;
-        while r >= 0 && r < 8 && f >= 0 && f < 8 {
-            let s = (r * 8 + f) as u8;
-            let bit = 1u64 << s;
-            attacks |= bit;
-            if occ & bit != 0 {
-                break;
-            }
-            r += dr;
-            f += df;
-        }
-    }
-    attacks
+    magic::bishop_attacks(sq, occ)
 }
 
+#[inline(always)]
 pub fn rook_attacks(sq: Square, occ: u64) -> u64 {
-    let mut attacks = 0u64;
-    let dirs: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    let r0 = (sq / 8) as i8;
-    let f0 = (sq % 8) as i8;
-    for &(dr, df) in &dirs {
-        let mut r = r0 + dr;
-        let mut f = f0 + df;
-        while r >= 0 && r < 8 && f >= 0 && f < 8 {
-            let s = (r * 8 + f) as u8;
-            let bit = 1u64 << s;
-            attacks |= bit;
-            if occ & bit != 0 {
-                break;
-            }
-            r += dr;
-            f += df;
-        }
-    }
-    attacks
+    magic::rook_attacks(sq, occ)
 }
 
 #[inline(always)]
 pub fn queen_attacks(sq: Square, occ: u64) -> u64 {
-    bishop_attacks(sq, occ) | rook_attacks(sq, occ)
+    magic::queen_attacks(sq, occ)
 }
 
 // Bit manipulation helpers
