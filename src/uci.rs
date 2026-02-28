@@ -1,20 +1,23 @@
 use crate::board::{Board, init_zobrist};
 use crate::bitboard::init_tables;
 use crate::movegen::*;
-use crate::search::*;
+use crate::nnue;
+use crate::threads::smp_search;
 use crate::time_mgmt::TimeControl;
 use crate::tt::TT;
 use crate::types::*;
 use std::io::{self, BufRead};
 
 pub fn uci_loop() {
+    crate::magic::init_magics();
     init_tables();
     init_zobrist();
     crate::search::init_lmr();
-    crate::eval::init_pawn_table();
+    nnue::init_nnue();
 
     let mut board = Board::startpos();
     let mut tt = TT::new(64); // 64 MB
+    let mut num_threads: usize = 1;
 
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
@@ -34,9 +37,13 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                println!("id name Oxide Chess");
+                println!("id name VibeChess 1.1");
                 println!("id author JoseR");
                 println!("option name Hash type spin default 64 min 1 max 1024");
+                println!("option name Threads type spin default 1 min 1 max 64");
+                println!("option name UseNNUE type check default false");
+                println!("option name NNUEBlend type spin default 20 min 0 max 100");
+                println!("option name EvalFile type string default <empty>");
                 println!("uciok");
             }
             "isready" => {
@@ -52,6 +59,37 @@ pub fn uci_loop() {
                                 tt = TT::new(mb);
                             }
                         }
+                        "threads" => {
+                            if let Ok(t) = tokens[4].parse::<usize>() {
+                                num_threads = t.max(1).min(64);
+                            }
+                        }
+                        "usennue" => {
+                            let v = tokens[4].to_ascii_lowercase();
+                            let enabled = v == "true" || v == "1" || v == "on" || v == "yes";
+                            nnue::set_enabled(enabled);
+                            println!(
+                                "info string UseNNUE {}",
+                                if enabled { "enabled" } else { "disabled" }
+                            );
+                        }
+                        "nnueblend" => {
+                            if let Ok(v) = tokens[4].parse::<usize>() {
+                                let clamped = v.min(100);
+                                nnue::set_blend_percent(clamped);
+                                println!("info string NNUEBlend {}", clamped);
+                            }
+                        }
+                        "evalfile" => {
+                            match nnue::load_eval_file(tokens[4]) {
+                                Ok(()) => {
+                                    println!("info string EvalFile loaded {}", tokens[4]);
+                                }
+                                Err(e) => {
+                                    println!("info string EvalFile load failed: {}", e);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -65,10 +103,9 @@ pub fn uci_loop() {
             }
             "go" => {
                 let tc = parse_go(&tokens, board.side);
-                let mut info = SearchInfo::new();
-                info.tc = tc;
-                iterative_deepening(&mut board, &mut info, &mut tt);
-                println!("bestmove {}", info.best_move.to_uci());
+                tt.bump_generation();
+                let result = smp_search(&board, tc, &tt, num_threads);
+                println!("bestmove {}", result.best_move.to_uci());
             }
             "perft" => {
                 if tokens.len() > 1 {

@@ -1,9 +1,26 @@
 [package]
-name = "chess_engine"
-version = "0.1.0"
+name = "vibechess"
+version = "1.1.0"
 edition = "2021"
 
+[lib]
+name = "vibechess"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vibechess"
+path = "src/main.rs"
+
+[[bin]]
+name = "tuner"
+path = "src/bin/tuner.rs"
+
+[[bin]]
+name = "datagen"
+path = "src/bin/datagen.rs"
+
 [dependencies]
+rayon = "1.10"
 
 [profile.release]
 opt-level = 3

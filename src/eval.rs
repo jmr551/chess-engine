@@ -26,21 +26,8 @@ impl PawnTable {
     }
 }
 
-// Global pawn table (thread-local for safety)
-static mut PAWN_TABLE: Option<PawnTable> = None;
-
-pub fn init_pawn_table() {
-    unsafe {
-        PAWN_TABLE = Some(PawnTable::new());
-    }
-}
-
-fn pawn_table() -> &'static mut PawnTable {
-    unsafe { PAWN_TABLE.as_mut().unwrap() }
-}
-
 /// Compute a hash key for just the pawns
-fn pawn_hash(board: &Board) -> u64 {
+pub fn pawn_hash(board: &Board) -> u64 {
     let z = zobrist();
     let mut h = 0u64;
     for color in 0..2usize {
@@ -341,7 +328,7 @@ const ROOK_TROPISM_MG: i32 = 3;
 const QUEEN_TROPISM_MG: i32 = 4;
 const QUEEN_TROPISM_EG: i32 = 3;
 
-pub fn evaluate(board: &Board) -> i32 {
+pub fn evaluate(board: &Board, pt: &mut PawnTable) -> i32 {
     let mut mg = [0i32; 2];
     let mut eg = [0i32; 2];
     let mut phase = 0i32;
@@ -363,7 +350,6 @@ pub fn evaluate(board: &Board) -> i32 {
 
     // === Pawn structure (cached in pawn hash table) ===
     let pawn_key = pawn_hash(board);
-    let pt = pawn_table();
     let pt_idx = (pawn_key as usize) & pt.mask;
     let cached = &pt.table[pt_idx];
 
@@ -670,6 +656,45 @@ pub fn evaluate(board: &Board) -> i32 {
             mg[color] += BISHOP_PAIR_MG + open_scale / 2;
             eg[color] += BISHOP_PAIR_EG + open_scale;
         }
+    }
+
+    // === Fianchetto bonus: bishop on g2/b2/g7/b7 with pawn shield nearby ===
+    for color in 0..2usize {
+        let bishops = board.pieces[color][BISHOP as usize];
+        let our_pawns = board.pieces[color][PAWN as usize];
+        let fia_sqs: [(u8, u64); 2] = if color == 0 {
+            // White: g2(14) needs f2+h2, b2(9) needs a2+c2
+            [(14, 1u64 << 13 | 1u64 << 15), (9, 1u64 << 8 | 1u64 << 10)]
+        } else {
+            // Black: g7(54) needs f7+h7, b7(49) needs a7+c7
+            [(54, 1u64 << 53 | 1u64 << 55), (49, 1u64 << 48 | 1u64 << 50)]
+        };
+        for &(sq, shield) in &fia_sqs {
+            if (1u64 << sq) & bishops != 0 && our_pawns & shield == shield {
+                mg[color] += 15;
+                eg[color] += 5;
+            }
+        }
+    }
+
+    // === Piece connectivity: bonus for pieces defended by other non-pawn pieces ===
+    for color in 0..2usize {
+        let our_pieces = board.occupancy[color] & !board.pieces[color][PAWN as usize]
+            & !board.pieces[color][KING as usize];
+        // Compute attack mask of all non-pawn, non-king pieces
+        let mut defense = 0u64;
+        let mut knights = board.pieces[color][KNIGHT as usize];
+        while knights != 0 { let sq = pop_lsb(&mut knights); defense |= knight_attacks(sq); }
+        let mut bishops = board.pieces[color][BISHOP as usize];
+        while bishops != 0 { let sq = pop_lsb(&mut bishops); defense |= bishop_attacks(sq, board.all); }
+        let mut rooks = board.pieces[color][ROOK as usize];
+        while rooks != 0 { let sq = pop_lsb(&mut rooks); defense |= rook_attacks(sq, board.all); }
+        let mut queens = board.pieces[color][QUEEN as usize];
+        while queens != 0 { let sq = pop_lsb(&mut queens); defense |= queen_attacks(sq, board.all); }
+        // Count our pieces defended by other pieces
+        let connected = popcount(our_pieces & defense) as i32;
+        mg[color] += connected * 3;
+        eg[color] += connected * 2;
     }
 
     // === Bishop bad pawns: penalty for own pawns on same color complex ===

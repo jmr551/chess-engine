@@ -1,5 +1,6 @@
 use crate::bitboard::*;
 use crate::types::*;
+use std::sync::OnceLock;
 
 // Zobrist keys
 pub struct ZobristKeys {
@@ -18,38 +19,38 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-static mut ZOBRIST: Option<ZobristKeys> = None;
+static ZOBRIST: OnceLock<ZobristKeys> = OnceLock::new();
 
 pub fn init_zobrist() {
-    let mut seed: u64 = 0x12345678DEADBEEF;
-    let mut keys = ZobristKeys {
-        piece_sq: [[[0u64; 64]; 6]; 2],
-        side: 0,
-        castling: [0u64; 16],
-        ep_file: [0u64; 8],
-    };
-    for color in 0..2 {
-        for piece in 0..6 {
-            for sq in 0..64 {
-                keys.piece_sq[color][piece][sq] = xorshift64(&mut seed);
+    ZOBRIST.get_or_init(|| {
+        let mut seed: u64 = 0x12345678DEADBEEF;
+        let mut keys = ZobristKeys {
+            piece_sq: [[[0u64; 64]; 6]; 2],
+            side: 0,
+            castling: [0u64; 16],
+            ep_file: [0u64; 8],
+        };
+        for color in 0..2 {
+            for piece in 0..6 {
+                for sq in 0..64 {
+                    keys.piece_sq[color][piece][sq] = xorshift64(&mut seed);
+                }
             }
         }
-    }
-    keys.side = xorshift64(&mut seed);
-    for i in 0..16 {
-        keys.castling[i] = xorshift64(&mut seed);
-    }
-    for i in 0..8 {
-        keys.ep_file[i] = xorshift64(&mut seed);
-    }
-    unsafe {
-        ZOBRIST = Some(keys);
-    }
+        keys.side = xorshift64(&mut seed);
+        for i in 0..16 {
+            keys.castling[i] = xorshift64(&mut seed);
+        }
+        for i in 0..8 {
+            keys.ep_file[i] = xorshift64(&mut seed);
+        }
+        keys
+    });
 }
 
 #[inline(always)]
 pub fn zobrist() -> &'static ZobristKeys {
-    unsafe { ZOBRIST.as_ref().unwrap() }
+    ZOBRIST.get().unwrap()
 }
 
 #[derive(Clone, Copy)]

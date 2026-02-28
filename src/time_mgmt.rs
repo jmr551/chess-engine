@@ -1,6 +1,7 @@
 use crate::types::*;
 use std::time::Instant;
 
+#[derive(Clone)]
 pub struct TimeControl {
     pub start: Instant,
     pub allocated_ms: u64,
