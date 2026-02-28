@@ -456,14 +456,20 @@ fn negamax(
     {
         let pc_beta = beta + 200;
         let pc_depth = depth - 4;
-        let mut captures = generate_legal_captures(board);
+        let mut captures = Vec::with_capacity(64);
+        generate_pseudo_captures(board, &mut captures);
         let mut cap_scores: Vec<i32> = captures.iter().map(|m| score_capture(*m, board)).collect();
+        let us_pc = board.side;
         for i in 0..captures.len() {
             pick_move(&mut captures, &mut cap_scores, i);
             let mv = captures[i];
             if cap_scores[i] < 0 { break; }
 
             board.make_move(mv);
+            if board.is_square_attacked(board.king_sq[us_pc as usize], board.side) {
+                board.unmake_move();
+                continue;
+            }
             info.ply += 1;
             let score = -negamax(board, pc_depth, -pc_beta, -pc_beta + 1, info, tt, false);
             info.ply -= 1;
@@ -483,18 +489,9 @@ fn negamax(
         depth
     };
 
-    let mut moves = generate_legal_moves(board);
-
-    if moves.is_empty() {
-        if in_check {
-            return -MATE_SCORE + info.ply as i32;
-        } else {
-            return 0;
-        }
-    }
-
-    // Single reply extension: if only one legal move, extend search
-    let single_reply = moves.len() == 1;
+    let mut moves = Vec::with_capacity(256);
+    generate_pseudo_legal(board, &mut moves);
+    let our_side = board.side;
 
     // Singular extensions: if TT move is significantly better, extend its search
     let mut singular_move = Move::NONE;
@@ -513,6 +510,10 @@ fn negamax(
                 continue;
             }
             board.make_move(*mv);
+            if board.is_square_attacked(board.king_sq[our_side as usize], board.side) {
+                board.unmake_move();
+                continue;
+            }
             info.ply += 1;
             let se_score = -negamax(board, s_depth, -s_beta - 1, -s_beta, info, tt, false);
             info.ply -= 1;
@@ -624,78 +625,85 @@ fn negamax(
 
         let is_quiet = !mv.is_capture() && !mv.is_promotion() && !mv.is_ep();
 
-        // Futility pruning: skip quiet moves at low depth when eval is far below alpha
-        if futility_pruning && moves_searched > 0 && is_quiet {
-            moves_searched += 1;
-            continue;
-        }
-
-        // Late move pruning (LMP): at low depths, skip late quiet and bad capture moves
-        let lmp_threshold = if improving { 5 + depth * depth } else { 3 + depth * depth };
-        if !in_check && !is_pv && depth <= 7 && moves_searched >= lmp_threshold as usize {
-            if is_quiet || (mv.is_capture() && scores[i] < 0) {
+        // Pre-move pruning (uses pre-move board state; guarded by moves_searched > 0)
+        if moves_searched > 0 {
+            // Futility pruning: skip quiet moves at low depth when eval is far below alpha
+            if futility_pruning && is_quiet {
                 moves_searched += 1;
                 continue;
             }
-        }
 
-        // History pruning: skip quiet moves with very negative combined history
-        if !in_check && !is_pv && depth <= 6 && moves_searched > 0 && is_quiet {
-            let hist = info.history[board.side as usize][mv.from_sq() as usize][mv.to_sq() as usize];
-            let ch = if prev_piece < 6 && (mv.piece() as usize) < 6 {
-                info.cont_history.get(prev_piece, prev_to, mv.piece() as usize, mv.to_sq() as usize)
-            } else {
-                0
-            };
-            let combined = hist + ch / 2;
-            let hist_threshold = if improving { -3000 * depth } else { -1500 * depth };
-            if combined < hist_threshold {
-                moves_searched += 1;
-                continue;
+            // Late move pruning (LMP): at low depths, skip late quiet and bad capture moves
+            let lmp_threshold = if improving { 5 + depth * depth } else { 3 + depth * depth };
+            if !in_check && !is_pv && depth <= 7 && moves_searched >= lmp_threshold as usize {
+                if is_quiet || (mv.is_capture() && scores[i] < 0) {
+                    moves_searched += 1;
+                    continue;
+                }
+            }
+
+            // History pruning: skip quiet moves with very negative combined history
+            if !in_check && !is_pv && depth <= 6 && is_quiet {
+                let hist = info.history[our_side as usize][mv.from_sq() as usize][mv.to_sq() as usize];
+                let ch = if prev_piece < 6 && (mv.piece() as usize) < 6 {
+                    info.cont_history.get(prev_piece, prev_to, mv.piece() as usize, mv.to_sq() as usize)
+                } else {
+                    0
+                };
+                let combined = hist + ch / 2;
+                let hist_threshold = if improving { -3000 * depth } else { -1500 * depth };
+                if combined < hist_threshold {
+                    moves_searched += 1;
+                    continue;
+                }
+            }
+
+            // SEE pruning: skip bad captures at low depths in non-PV
+            if !is_pv && depth <= 5 && mv.is_capture() && !mv.is_promotion() {
+                if board.see(mv) < -80 * depth {
+                    moves_searched += 1;
+                    continue;
+                }
+            }
+
+            // SEE pruning for quiet moves: at low depth skip moves that lose material
+            if !is_pv && !in_check && depth <= 8 && moves_searched > 3 && is_quiet {
+                if board.see(mv) < -15 * depth * depth {
+                    moves_searched += 1;
+                    continue;
+                }
             }
         }
 
-        // SEE pruning: skip bad captures at low depths in non-PV
-        if !is_pv && depth <= 5 && moves_searched > 0 && mv.is_capture() && !mv.is_promotion() {
-            if board.see(mv) < -80 * depth {
-                moves_searched += 1;
-                continue;
-            }
-        }
-
-        // SEE pruning for quiet moves: at low depth skip moves that lose material
-        if !is_pv && !in_check && depth <= 8 && moves_searched > 3 && is_quiet {
-            if board.see(mv) < -15 * depth * depth {
-                moves_searched += 1;
-                continue;
-            }
-        }
-
+        // Pre-move computations that need pre-move board state
         // Recapture detection: only in PV nodes, previous move captured on a square, this move recaptures
         let is_recapture = is_pv && mv.is_capture() && info.ply > 0 && {
             let prev_mv = board.history.last().map(|u| u.mv).unwrap_or(Move::NONE);
             prev_mv != Move::NONE && prev_mv != Move::NULL && prev_mv.is_capture() && mv.to_sq() == prev_mv.to_sq()
         };
 
-        // Extensions: singular move (with double), single reply, recapture (PV only), pawn push, negative extension
+        // Extensions: singular move (with double), recapture (PV only), pawn push, negative extension
         let extension = if mv == singular_move {
             if singular_double { 2 } else { 1 }
-        } else if single_reply {
-            1
         } else if is_recapture {
             1
         } else if mv.piece() == PAWN && !mv.is_capture() {
-            // Extend pawn pushes to rank 7 (one step from promotion)
             let to_rank = mv.to_sq() / 8;
-            let rel_rank = if board.side == WHITE { to_rank } else { 7 - to_rank };
+            let rel_rank = if our_side == WHITE { to_rank } else { 7 - to_rank };
             if rel_rank >= 6 { 1 } else { 0 }
         } else if singular_failed && !mv.is_capture() {
-            -1 // negative extension: reduce non-TT quiet moves when position is not singular
+            -1
         } else {
             0
         };
 
+        // Make move and inline legality check
         board.make_move(mv);
+        if board.is_square_attacked(board.king_sq[our_side as usize], board.side) {
+            board.unmake_move();
+            continue;
+        }
+
         if info.ply < MAX_PLY {
             info.move_stack[info.ply] = mv;
         }
@@ -895,6 +903,15 @@ fn negamax(
         moves_searched += 1;
     }
 
+    // Mate/stalemate detection: no legal move found
+    if best_score == -INFINITY {
+        if in_check {
+            return -MATE_SCORE + info.ply as i32;
+        } else {
+            return 0;
+        }
+    }
+
     let flag = if best_score >= beta {
         TT_FLAG_BETA
     } else if alpha != orig_alpha {
@@ -968,10 +985,9 @@ fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInf
 
     // When in check, we must search all evasions (not just captures)
     if in_check {
-        let mut moves = generate_legal_moves(board);
-        if moves.is_empty() {
-            return -MATE_SCORE + info.ply as i32;
-        }
+        let mut moves = Vec::with_capacity(256);
+        generate_pseudo_legal(board, &mut moves);
+        let us_check = board.side;
 
         // Score evasions: captures get MVV-LVA + 10000, promotions 9000, quiets 0
         let mut scores: Vec<i32> = moves.iter().map(|m| {
@@ -989,6 +1005,10 @@ fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInf
             pick_move(&mut moves, &mut scores, i);
             let mv = moves[i];
             board.make_move(mv);
+            if board.is_square_attacked(board.king_sq[us_check as usize], board.side) {
+                board.unmake_move();
+                continue;
+            }
             info.ply += 1;
             let score = -quiescence(board, -beta, -alpha, info, tt);
             info.ply -= 1;
@@ -1007,6 +1027,9 @@ fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInf
             if score > alpha {
                 alpha = score;
             }
+        }
+        if best_score == -INFINITY {
+            return -MATE_SCORE + info.ply as i32;
         }
         return best_score;
     }
@@ -1050,9 +1073,11 @@ fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInf
         alpha = stand_pat;
     }
 
-    let mut captures = generate_legal_captures(board);
+    let mut captures = Vec::with_capacity(64);
+    generate_pseudo_captures(board, &mut captures);
     let mut scores: Vec<i32> = captures.iter().map(|m| score_capture(*m, board)).collect();
     let mut best_move = Move::NONE;
+    let us_qs = board.side;
 
     // Boost captures with capture history (differentiates same-SEE captures)
     for i in 0..captures.len() {
@@ -1093,6 +1118,10 @@ fn quiescence(board: &mut Board, mut alpha: i32, beta: i32, info: &mut SearchInf
         }
 
         board.make_move(mv);
+        if board.is_square_attacked(board.king_sq[us_qs as usize], board.side) {
+            board.unmake_move();
+            continue;
+        }
         info.ply += 1;
         let score = -quiescence(board, -beta, -alpha, info, tt);
         info.ply -= 1;
