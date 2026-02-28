@@ -35,7 +35,7 @@ pub fn uci_loop() {
 
         match tokens[0] {
             "uci" => {
-                println!("id name Oxide Chess");
+                println!("id name VibeChess 1.1");
                 println!("id author JoseR");
                 println!("option name Hash type spin default 64 min 1 max 1024");
                 println!("option name Threads type spin default 1 min 1 max 64");
