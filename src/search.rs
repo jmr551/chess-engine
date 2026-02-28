@@ -1,5 +1,5 @@
 use crate::board::Board;
-use crate::eval::evaluate;
+use crate::eval::{evaluate, pawn_hash};
 use crate::movegen::*;
 use crate::movesort::*;
 use crate::time_mgmt::TimeControl;
@@ -57,6 +57,36 @@ impl ContHistory {
     }
 }
 
+/// Correction history: corrects static eval based on pawn structure
+/// Indexed by [side][pawn_hash & mask]
+pub struct CorrectionHistory {
+    data: Vec<[i32; 2]>,
+    mask: usize,
+}
+
+impl CorrectionHistory {
+    pub fn new() -> Self {
+        let size = 16384; // 16K entries
+        CorrectionHistory {
+            data: vec![[0i32; 2]; size],
+            mask: size - 1,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, pawn_hash: u64, side: usize) -> i32 {
+        self.data[(pawn_hash as usize) & self.mask][side]
+    }
+
+    #[inline(always)]
+    pub fn update(&mut self, pawn_hash: u64, side: usize, diff: i32) {
+        let entry = &mut self.data[(pawn_hash as usize) & self.mask][side];
+        // Smooth update: weighted average, clamped to reasonable range
+        *entry += (diff - *entry) / 16;
+        *entry = (*entry).clamp(-256, 256);
+    }
+}
+
 pub struct SearchInfo {
     pub nodes: u64,
     pub ply: usize,
@@ -65,9 +95,12 @@ pub struct SearchInfo {
     pub killers: [[Move; 2]; MAX_PLY],
     pub history: [[[i32; 64]; 64]; 2],
     pub cap_history: [[[i32; 6]; 64]; 6], // [piece][to_sq][captured_piece]
-    pub cont_history: ContHistory,         // [prev_piece][prev_to][piece][to_sq]
+    pub cont_history: ContHistory,         // 1-ply: [prev_piece][prev_to][piece][to_sq]
+    pub cont_history_2: ContHistory,       // 2-ply: [prev2_piece][prev2_to][piece][to_sq]
     pub countermoves: [[Move; 64]; 64],   // indexed by [from][to] of previous move
     pub eval_stack: [i32; MAX_PLY],       // static eval at each ply for improving detection
+    pub move_stack: [Move; MAX_PLY],      // move made at each ply (for cont_history_2)
+    pub correction: CorrectionHistory,    // pawn-structure-based eval correction
     pub tc: TimeControl,
     pub stopped: bool,
     pub best_move: Move,
@@ -85,8 +118,11 @@ impl SearchInfo {
             history: [[[0i32; 64]; 64]; 2],
             cap_history: [[[0i32; 6]; 64]; 6],
             cont_history: ContHistory::new(),
+            cont_history_2: ContHistory::new(),
             countermoves: [[Move::NONE; 64]; 64],
             eval_stack: [0i32; MAX_PLY],
+            move_stack: [Move::NONE; MAX_PLY],
+            correction: CorrectionHistory::new(),
             tc: TimeControl::new(),
             stopped: false,
             best_move: Move::NONE,
@@ -111,6 +147,9 @@ impl SearchInfo {
             }
         }
         for v in self.cont_history.data.iter_mut() {
+            *v /= 2;
+        }
+        for v in self.cont_history_2.data.iter_mut() {
             *v /= 2;
         }
     }
@@ -321,8 +360,14 @@ fn negamax(
         tt_mv
     };
 
-    // Static eval for pruning decisions
-    let static_eval = if !in_check { evaluate(board) } else { -INFINITY };
+    // Static eval for pruning decisions, corrected by pawn-structure history
+    let static_eval = if !in_check {
+        let raw = evaluate(board);
+        let corr = info.correction.get(pawn_hash(board), board.side as usize);
+        raw + corr
+    } else {
+        -INFINITY
+    };
 
     // Store eval in stack for improving detection
     if info.ply < MAX_PLY {
@@ -330,8 +375,17 @@ fn negamax(
     }
 
     // Improving: is our static eval better than 2 plies ago?
-    let improving = !in_check && info.ply >= 2
-        && static_eval > info.eval_stack[info.ply - 2];
+    // Falls back to ply-4 when ply-2 was in check (eval = -INFINITY)
+    let improving = !in_check && info.ply >= 2 && {
+        let prev2 = info.eval_stack[info.ply - 2];
+        if prev2 != -INFINITY {
+            static_eval > prev2
+        } else if info.ply >= 4 {
+            static_eval > info.eval_stack[info.ply - 4]
+        } else {
+            false
+        }
+    };
 
     // Use TT score to correct eval for pruning when it provides better information
     let eval = if !in_check && tt_move != Move::NONE {
@@ -512,18 +566,33 @@ fn negamax(
         (Move::NONE, 6, 0)
     };
 
+    // Get 2-ply-ago move info for cont_history_2 (our previous move)
+    let (prev2_piece, prev2_to) = if info.ply >= 2 {
+        let mv2 = info.move_stack[info.ply - 2];
+        if mv2 != Move::NONE && mv2 != Move::NULL {
+            (mv2.piece() as usize, mv2.to_sq() as usize)
+        } else {
+            (6, 0)
+        }
+    } else {
+        (6, 0)
+    };
+
     let mut scores = Vec::with_capacity(moves.len());
     score_moves(&moves, &mut scores, tt_move, &killers, countermove, &info.history, &info.cap_history, board.side, board);
 
-    // Add continuation history bonus for quiet moves
-    if prev_piece < 6 {
-        for i in 0..moves.len() {
-            let mv = moves[i];
-            if !mv.is_capture() && !mv.is_promotion() && !mv.is_ep() {
-                let piece = mv.piece() as usize;
-                let to = mv.to_sq() as usize;
-                if piece < 6 {
+    // Add continuation history bonus for quiet moves (1-ply and 2-ply)
+    for i in 0..moves.len() {
+        let mv = moves[i];
+        if !mv.is_capture() && !mv.is_promotion() && !mv.is_ep() {
+            let piece = mv.piece() as usize;
+            let to = mv.to_sq() as usize;
+            if piece < 6 {
+                if prev_piece < 6 {
                     scores[i] += info.cont_history.get(prev_piece, prev_to, piece, to) / 2;
+                }
+                if prev2_piece < 6 {
+                    scores[i] += info.cont_history_2.get(prev2_piece, prev2_to, piece, to) / 3;
                 }
             }
         }
@@ -540,11 +609,11 @@ fn negamax(
     let mut captures_searched: Vec<Move> = Vec::with_capacity(16);
 
     // Futility pruning: tighter when improving (position getting better), wider when not
-    let futility_pruning = !in_check && !is_pv && depth <= 5 && info.ply > 0 && {
+    let futility_pruning = !in_check && !is_pv && depth <= 7 && info.ply > 0 && {
         let margin = if improving {
-            [0, 200, 350, 500, 650, 800][depth as usize]
+            [0, 200, 350, 500, 650, 800, 950, 1100][depth as usize]
         } else {
-            [0, 300, 450, 600, 750, 900][depth as usize]
+            [0, 300, 450, 600, 750, 900, 1050, 1200][depth as usize]
         };
         eval + margin < alpha
     };
@@ -563,7 +632,7 @@ fn negamax(
 
         // Late move pruning (LMP): at low depths, skip late quiet and bad capture moves
         let lmp_threshold = if improving { 5 + depth * depth } else { 3 + depth * depth };
-        if !in_check && !is_pv && depth <= 5 && moves_searched >= lmp_threshold as usize {
+        if !in_check && !is_pv && depth <= 7 && moves_searched >= lmp_threshold as usize {
             if is_quiet || (mv.is_capture() && scores[i] < 0) {
                 moves_searched += 1;
                 continue;
@@ -595,7 +664,7 @@ fn negamax(
         }
 
         // SEE pruning for quiet moves: at low depth skip moves that lose material
-        if !is_pv && !in_check && depth <= 6 && moves_searched > 3 && is_quiet {
+        if !is_pv && !in_check && depth <= 8 && moves_searched > 3 && is_quiet {
             if board.see(mv) < -15 * depth * depth {
                 moves_searched += 1;
                 continue;
@@ -627,6 +696,9 @@ fn negamax(
         };
 
         board.make_move(mv);
+        if info.ply < MAX_PLY {
+            info.move_stack[info.ply] = mv;
+        }
         info.ply += 1;
 
         let score;
@@ -649,15 +721,20 @@ fn negamax(
                     let hist = info.history[board.side as usize ^ 1][mv.from_sq() as usize][mv.to_sq() as usize];
                     reduction -= (hist / 5000).clamp(-2, 2);
                     // Continuation history LMR adjustment + extra for terrible combined
-                    if prev_piece < 6 {
-                        let piece = mv.piece() as usize;
-                        let to = mv.to_sq() as usize;
-                        if piece < 6 {
-                            let ch = info.cont_history.get(prev_piece, prev_to, piece, to);
+                    let piece = mv.piece() as usize;
+                    let to = mv.to_sq() as usize;
+                    if piece < 6 {
+                        let mut ch = 0i32;
+                        if prev_piece < 6 {
+                            ch = info.cont_history.get(prev_piece, prev_to, piece, to);
                             reduction -= (ch / 5000).clamp(-1, 1);
-                            if hist + ch < -8000 {
-                                reduction += 1;
-                            }
+                        }
+                        if prev2_piece < 6 {
+                            let ch2 = info.cont_history_2.get(prev2_piece, prev2_to, piece, to);
+                            reduction -= (ch2 / 8000).clamp(-1, 1);
+                        }
+                        if hist + ch < -8000 {
+                            reduction += 1;
                         }
                     }
                     // Eval-based: reduce more when eval is well above beta
@@ -768,6 +845,21 @@ fn negamax(
                                 }
                             }
                         }
+                        // 2-ply continuation history update
+                        if prev2_piece < 6 {
+                            let piece = mv.piece() as usize;
+                            let to = mv.to_sq() as usize;
+                            if piece < 6 {
+                                info.cont_history_2.update(prev2_piece, prev2_to, piece, to, bonus);
+                            }
+                            for &qm in &quiets_searched {
+                                let qp = qm.piece() as usize;
+                                let qt = qm.to_sq() as usize;
+                                if qp < 6 {
+                                    info.cont_history_2.update(prev2_piece, prev2_to, qp, qt, -bonus);
+                                }
+                            }
+                        }
                     } else if mv.is_capture() {
                         // Capture history bonus for cutoff capture
                         let p = mv.piece() as usize;
@@ -814,6 +906,12 @@ fn negamax(
     if !info.stopped {
         let tt_score = score_to_tt(best_score, info.ply);
         tt.store(board.hash, depth, tt_score, best_move, flag);
+
+        // Update correction history when we have a reliable score
+        if !in_check && best_score.abs() < MATE_SCORE - 100 && static_eval != -INFINITY {
+            let diff = best_score - static_eval;
+            info.correction.update(pawn_hash(board), board.side as usize, diff);
+        }
     }
 
     best_score
